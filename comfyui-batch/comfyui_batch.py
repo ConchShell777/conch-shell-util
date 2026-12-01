@@ -59,6 +59,8 @@ def find_task_display_nodes(prompt):
 
 
 def extract_task_result(prompt, history):
+    if 'agent_response' in history:
+        return agent_result(history)
     mapping = find_task_display_nodes(prompt)
     outputs = {str(k): v for k, v in history.get('outputs', {}).items()}
     result = {'nodes': mapping, 'api_logs': [], 'status_outputs': [],
@@ -347,6 +349,85 @@ class ComfyClient:
             time.sleep(1)
 
 
+
+class AgentClient(ComfyClient):
+    def __init__(self, url, index='0', storage='tmp0'):
+        super().__init__(url)
+        if not str(index).isdigit() or not 0 <= int(index) <= 65535:
+            raise ValueError('实例编号必须是 0 到 65535 的整数')
+        if not storage.strip():
+            raise ValueError('Storage 不能为空')
+        self.prefix = f'/comfyui/v1/workflow/{int(index)}/task/'
+        self.storage = storage.strip()
+        self.pending_id = None
+
+    def call(self, route, payload=None):
+        data = super().call(route, payload)
+        if isinstance(data, dict) and data.get('Code') not in (None, 0, 200):
+            raise RuntimeError(f"Agent 错误 {data['Code']}: {data.get('Message', '')}")
+        return data
+
+    def probe(self):
+        data = self.call(self.prefix + 'query?TaskId=' + str(uuid.uuid4()))
+        if data.get('Status') not in ('NotFound', 'Processing', 'Success', 'Failure'):
+            raise ValueError('查询接口未返回有效的 Status')
+
+    def submit(self, prompt):
+        if placeholders(prompt):
+            raise ValueError('工作流仍包含未替换占位符')
+        self.pending_id = str(uuid.uuid4())
+        self.call(self.prefix + 'submit', {'TaskId': self.pending_id, 'Storage': self.storage,
+                  'Data': {'Workflows': [{'Raw': prompt}]}})
+        return self.pending_id
+
+    def wait(self, prompt_id, timeout, log):
+        deadline = time.monotonic() + timeout
+        failures = 0
+        while time.monotonic() < deadline:
+            try:
+                data = self.call(self.prefix + 'query?TaskId=' + parse.quote(prompt_id, safe=''))
+                failures = 0
+            except (ConnectionError, RuntimeError, ValueError) as exc:
+                failures += 1
+                if failures >= 3:
+                    raise ConnectionError(f'Agent 查询失败，任务 {prompt_id} 状态未确认：{exc}') from exc
+                time.sleep(2)
+                continue
+            status = data.get('Status')
+            if status == 'NotFound':
+                raise ConnectionError(f'Agent 找不到任务 {prompt_id}，请检查服务重启或请求路由')
+            if status in ('Success', 'Failure'):
+                history = {'outputs': {}, 'agent_response': data}
+                if status == 'Failure':
+                    raise ExecutionFailure('Agent 执行失败：' + data.get('Reason', '未知原因'), history)
+                return history
+            if status != 'Processing':
+                raise ConnectionError(f'Agent 未知状态：{status}，任务 {prompt_id}')
+            time.sleep(1)
+        raise ConnectionError(f'Agent 任务 {prompt_id} 等待超时，可能仍在执行')
+
+
+def agent_result(history):
+    response = history['agent_response']
+    texts = []
+    for item in response.get('Data', {}).get('Datas', []):
+        texts.extend(t for t in item.get('Texts', []) if isinstance(t, str))
+    # Match complete status-only strings, never a substring inside a log.
+    states = []
+    for text in texts:
+        tokens = [t.strip() for t in text.strip().split('|')]
+        if tokens and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*', t or '') for t in tokens) and (
+                len(tokens) > 1 or tokens[0] == 'success' or tokens[0].startswith('failure')):
+            states.extend(tokens)
+    result = {'nodes': {}, 'api_logs': [], 'status_outputs': [],
+              'image_statuses': [{'image_index': i, 'status': t} for i, t in enumerate(states, 1)],
+              'fallback': {'text': max(texts, key=len, default=''), 'path': ['Data', 'Datas', 'Texts'], 'missing_roles': ['node_mapping']},
+              'has_task_nodes': True, 'unobserved_task_nodes': [] if states else ['unknown']}
+    result['failed_images'] = [x for x in result['image_statuses'] if x['status'] != 'success']
+    result['generation_failed'] = bool(result['failed_images'])
+    return result
+
+
 class BatchApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -358,6 +439,10 @@ class BatchApp(tk.Tk):
         self.busy = False
         self.files, self.items, self.params, self.rows = {}, {}, {}, {}
         self.selected, self.names = set(), []
+        self.mode = tk.StringVar(value='原生 ComfyUI')
+        self.agent_url = tk.StringVar(value='http://10.100.11.53:8317')
+        self.agent_index = tk.StringVar(value='0')
+        self.storage = tk.StringVar(value='tmp0')
         self.install = tk.StringVar()
         self.url = tk.StringVar(value='http://127.0.0.1:8188')
         self.repeat = tk.StringVar(value='1')
@@ -367,7 +452,7 @@ class BatchApp(tk.Tk):
         self.autosave_job = None
         self.last_saved_state = None
         self.restore_session()
-        for variable in (self.install, self.url, self.repeat, self.timeout):
+        for variable in (self.install, self.url, self.repeat, self.timeout, self.mode, self.agent_url, self.agent_index, self.storage):
             variable.trace_add('write', self.schedule_autosave)
         self.drain_job = self.after(100, self.drain)
         self.protocol('WM_DELETE_WINDOW', self.close)
@@ -376,7 +461,7 @@ class BatchApp(tk.Tk):
         self.capture_params()
         return {'version': 1, 'url': self.url.get(), 'install': self.install.get(),
                 'repeat': self.repeat.get(), 'timeout': self.timeout.get(),
-                'parameters': copy.deepcopy(self.params)}
+                'connection': self.connection_config(), 'parameters': copy.deepcopy(self.params)}
 
     def restore_session(self):
         if not STATE_FILE.exists():
@@ -389,6 +474,7 @@ class BatchApp(tk.Tk):
             for name, setting in params.items():
                 if not isinstance(setting, dict) or setting.get('type') not in ('string', 'int') or not isinstance(setting.get('value'), str) or setting.get('mode', '固定') not in ('固定', '随机', '递增'):
                     raise ValueError(f'参数配置无效：{name}')
+            self.restore_connection(data.get('connection', {}))
             self.params = params
             self.url.set(str(data.get('url', self.url.get())))
             self.install.set(str(data.get('install', '')))
@@ -425,6 +511,19 @@ class BatchApp(tk.Tk):
             text.edit_modified(False)
             self.schedule_autosave()
 
+    def connection_config(self):
+        return {name: getattr(self, name).get() for name in ('mode', 'agent_url', 'agent_index', 'storage')}
+
+    def restore_connection(self, data):
+        for name in ('mode', 'agent_url', 'agent_index', 'storage'):
+            if name in data:
+                getattr(self, name).set(str(data[name]))
+
+    def make_client(self):
+        if self.mode.get() == 'Agent 测试环境':
+            return AgentClient(self.agent_url.get().strip(), self.agent_index.get(), self.storage.get())
+        return ComfyClient(self.url.get().strip())
+
     def make_ui(self):
         top = ttk.Frame(self, padding=10)
         top.pack(fill='x')
@@ -436,6 +535,12 @@ class BatchApp(tk.Tk):
         self.connect_button.grid(row=1, column=2)
         top.columnconfigure(1, weight=1)
         ttk.Label(top, text='请先自行启动 ComfyUI。目录用于定位本地输出；图片输入需已存在于服务器 input 目录。').grid(row=2, column=0, columnspan=3, sticky='w')
+        remote = ttk.LabelFrame(self, text='执行环境（Agent 图片参数直接填写 URL）', padding=6)
+        remote.pack(fill='x', padx=10, pady=(0, 6))
+        ttk.Combobox(remote, textvariable=self.mode, values=('原生 ComfyUI', 'Agent 测试环境'), state='readonly', width=16).pack(side='left')
+        for label, variable, width in (('Agent 地址', self.agent_url, 32), ('实例 GPU=0 / CPU=30', self.agent_index, 6), ('Storage', self.storage, 10)):
+            ttk.Label(remote, text=label).pack(side='left', padx=4)
+            ttk.Entry(remote, textvariable=variable, width=width).pack(side='left')
         tools = ttk.Frame(self, padding=(10, 0, 10, 8))
         tools.pack(fill='x')
         for label, callback in (('导入文件夹', self.import_folder), ('一键全选', lambda: self.select_all(True)),
@@ -498,14 +603,21 @@ class BatchApp(tk.Tk):
     def test_connection(self):
         if self.busy:
             return
-        url = self.url.get().strip()
+        try:
+            client = self.make_client()
+        except Exception as exc:
+            self.log(str(exc))
+            return
         self.connect_button.configure(state='disabled')
         def worker():
             try:
-                client = ComfyClient(url)
-                client.call('/system_stats')
-                definitions = client.call('/object_info')
-                text = f'连接成功，服务器提供 {len(definitions)} 个节点类型'
+                if isinstance(client, AgentClient):
+                    client.probe()
+                    text = 'Agent 连接成功'
+                else:
+                    client.call('/system_stats')
+                    definitions = client.call('/object_info')
+                    text = f'连接成功，服务器提供 {len(definitions)} 个节点类型'
             except Exception as exc:
                 text = str(exc)
             self.events.put(('connection', text))
@@ -648,7 +760,7 @@ class BatchApp(tk.Tk):
         path = filedialog.asksaveasfilename(title='保存参数配置（建议存到工作流文件夹外）', defaultextension='.json')
         if path:
             try:
-                data = {'version': 1, 'url': self.url.get(), 'install': self.install.get(), 'repeat': self.repeat.get(), 'timeout': self.timeout.get(), 'parameters': self.params}
+                data = {'version': 1, 'url': self.url.get(), 'install': self.install.get(), 'repeat': self.repeat.get(), 'timeout': self.timeout.get(), 'connection': self.connection_config(), 'parameters': self.params}
                 Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
                 self.log(f'配置已保存：{path}')
             except Exception as exc:
@@ -669,6 +781,7 @@ class BatchApp(tk.Tk):
                 if not isinstance(value, dict) or value.get('type') not in ('string', 'int') or not isinstance(value.get('value'), str) or value.get('mode', '固定') not in ('固定', '随机', '递增'):
                     raise ValueError(f'参数配置无效：{name}')
             self.rows.clear()
+            self.restore_connection(data.get('connection', {}))
             self.params = params
             self.url.set(data.get('url', self.url.get()))
             self.install.set(data.get('install', ''))
@@ -695,11 +808,13 @@ class BatchApp(tk.Tk):
             repeats, timeout = int(self.repeat.get()), int(self.timeout.get())
             if repeats < 1 or timeout < 1:
                 raise ValueError('重复次数和等待上限必须是正整数')
-            client = ComfyClient(self.url.get().strip())
+            client = self.make_client()
             self.capture_params()
             config = copy.deepcopy({name: self.params[name] for name in self.names})
             parameter_values(config, 0)
             files = [copy.deepcopy(info) for p, info in self.files.items() if p in self.selected]
+            if isinstance(client, AgentClient) and any(f['kind'] != 'API' for f in files):
+                raise ValueError('Agent 远程模式仅支持 API 格式工作流')
             install = self.install.get().strip()
             report_dir = Path(__file__).resolve().parent / 'batch_results' / (datetime.now().strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex[:6])
             report_dir.mkdir(parents=True)
@@ -722,6 +837,14 @@ class BatchApp(tk.Tk):
             temp.replace(report_dir / 'report.json')
         def outputs(history):
             found = []
+            if 'agent_response' in history:
+                for item in history['agent_response'].get('Data', {}).get('Datas', []):
+                    for group in ('Images', 'Videos'):
+                        for media in item.get(group, []):
+                            for kind, url in media.items():
+                                if isinstance(url, str):
+                                    found.append({'field': kind, 'url': url})
+                return found
             base = Path(install) if install else None
             if base and (base / 'ComfyUI').is_dir():
                 base /= 'ComfyUI'
@@ -739,7 +862,10 @@ class BatchApp(tk.Tk):
                         found.append(entry)
             return found
         try:
-            client.call('/system_stats')
+            if isinstance(client, AgentClient):
+                client.probe()
+            else:
+                client.call('/system_stats')
             definitions = client.call('/object_info') if any(f['kind'] == '普通' for f in files) else {}
             for info in files:
                 for repeat in range(repeats):
@@ -765,6 +891,8 @@ class BatchApp(tk.Tk):
                         try:
                             prompt_id = client.submit(prompt)
                         except ConnectionError as exc:
+                            if isinstance(client, AgentClient):
+                                record['prompt_id'] = client.pending_id
                             raise ConnectionError(f'提交响应丢失，可能已入队；请检查 ComfyUI 队列。{exc}') from exc
                         record.update(prompt_id=prompt_id, status='已入队')
                         save()

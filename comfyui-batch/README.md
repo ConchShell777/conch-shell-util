@@ -113,3 +113,13 @@ python -m unittest discover -s comfyui-batch -p "test_*.py" -v
 ```
 
 上面的命令在仓库根目录运行；在工具目录运行时将 -s comfyui-batch 改为 -s .。
+
+## Agent 远程测试环境
+
+在“执行环境”中选择“Agent 测试环境”，默认地址为 http://10.100.11.53:8317，实例编号 GPU 填 0、CPU 填 30，也可输入其他 0–65535 编号。Storage 默认 tmp0，可修改。不发送鉴权头；请求内容类型为 application/json。原生 ComfyUI 的服务地址仍单独保留，支持本地或远程直连。
+
+远程模式仅支持 API JSON。占位符先在本机替换，再通过 Data.Workflows[].Raw 提交；每次独立生成 TaskId，仅提交一个工作流，使用 query 轮询，不使用回调和 Handler 后处理。HTTP 200 下的 Code 错误和成功空响应均按协议处理。NotFound、查询中断或超时停止后续提交，不自动重试任务。图片参数直接填 URL，由实际工作流节点负责读取，不上传或下载输入图片。
+
+远程返回结果没有节点编号，程序从 Data.Datas[].Texts 识别完整状态字符串：以 | 分隔的简短标识符序列，或单个 success / failure 开头的标识符；非 success 项判失败。任意单个错误词无法与普通日志可靠区分，因此没有识别出状态时标记“生成状态未确认”。最长文本作为回退日志保存，完整 Agent 响应也落盘；Failure 的 Reason 一并写入失败日志。结果图片与视频使用接口返回的存储 URL，不拼接本地输出目录。两种环境的地址和 Agent 设置会随参数配置一起保存。
+
+离线测试覆盖 Agent 提交结构、成功空响应、HTTP 200 业务错误、状态识别、失败日志及 NotFound。尚未在真实内网测试环境执行生图。
