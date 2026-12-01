@@ -1,4 +1,4 @@
-﻿# ComfyUI 批量生图测试工具
+# ComfyUI 批量生图测试工具
 
 ## 启动
 
@@ -120,6 +120,6 @@ python -m unittest discover -s comfyui-batch -p "test_*.py" -v
 
 远程模式仅支持 API JSON。占位符先在本机替换，再通过 Data.Workflows[].Raw 提交；每次独立生成 TaskId，仅提交一个工作流，使用 query 轮询，不使用回调和 Handler 后处理。HTTP 200 下的 Code 错误和成功空响应均按协议处理。NotFound、查询中断或超时停止后续提交，不自动重试任务。图片参数直接填 URL，由实际工作流节点负责读取，不上传或下载输入图片。
 
-远程返回结果没有节点编号，程序从 Data.Datas[].Texts 识别完整状态字符串：以 | 分隔的简短标识符序列，或单个 success / failure 开头的标识符；非 success 项判失败。任意单个错误词无法与普通日志可靠区分，因此没有识别出状态时标记“生成状态未确认”。最长文本作为回退日志保存，完整 Agent 响应也落盘；Failure 的 Reason 一并写入失败日志。结果图片与视频使用接口返回的存储 URL，不拼接本地输出目录。两种环境的地址和 Agent 设置会随参数配置一起保存。
+远程模式以 Data.Datas[].Images 中的图片为判断依据，不再依赖 Texts 状态字符串。没有有效图片 URL 时为 failure_no_image；返回图片文件名不含 failure 时为 success；包含 failure_network、failure_safety、failure_other 等标识时提取原因，只有 failure 时记为 failure_other。检查 URL 解码后的文件名，忽略目录和查询参数；同一图片记录的原图、水印图、缩略图和处理图任一个文件名含 failure，都记为失败。一批中任一图片失败，该次运行标记失败。失败日志和报告包含原因、文件名及 URL；最长文本仍保留作为诊断日志。接口 Status=Failure 时仍按失败处理。结果图片与视频使用接口返回的存储 URL，不拼接本地输出目录。两种环境的地址和 Agent 设置会随参数配置一起保存。
 
 离线测试覆盖 Agent 提交结构、成功空响应、HTTP 200 业务错误、状态识别、失败日志及 NotFound。尚未在真实内网测试环境执行生图。

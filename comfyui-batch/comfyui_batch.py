@@ -110,6 +110,8 @@ def save_task_logs(report_dir, index, record, prompt, history, execution_error=N
         suffix = 'failure_log' if failed else 'fallback_log'
         log_file = report_dir / f'{index + 1:05d}_{suffix}.txt'
         sections = [f"工作流：{record['file']}", f"任务 ID：{record.get('prompt_id', '')}"]
+        if result['failed_images']:
+            sections.append('图片失败详情：' + json.dumps(result['failed_images'], ensure_ascii=False, indent=2))
         if execution_error:
             sections.append('ComfyUI 执行错误：' + str(execution_error))
         sections.append('识别的节点：' + json.dumps(result['nodes'], ensure_ascii=False))
@@ -412,18 +414,33 @@ def agent_result(history):
     texts = []
     for item in response.get('Data', {}).get('Datas', []):
         texts.extend(t for t in item.get('Texts', []) if isinstance(t, str))
-    # Match complete status-only strings, never a substring inside a log.
-    states = []
-    for text in texts:
-        tokens = [t.strip() for t in text.strip().split('|')]
-        if tokens and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*', t or '') for t in tokens) and (
-                len(tokens) > 1 or tokens[0] == 'success' or tokens[0].startswith('failure')):
-            states.extend(tokens)
+    images = []
+    for item in response.get('Data', {}).get('Datas', []):
+        for image in item.get('Images', []):
+            urls = [image.get(key) for key in ('OrigImage', 'MarkImage', 'TmbnImage', 'OperImage')
+                    if isinstance(image.get(key), str) and image[key].strip()]
+            if not urls:
+                continue
+            failures = []
+            filenames = []
+            for url in urls:
+                filename = parse.unquote(parse.urlsplit(url).path.rsplit('/', 1)[-1])
+                filenames.append(filename)
+                stem = filename.rsplit('.', 1)[0].lower()
+                if 'failure' in stem:
+                    match = re.search(r'failure_([a-z0-9]+)', stem)
+                    failures.append('failure_' + match.group(1) if match else 'failure_other')
+            images.append({'image_index': len(images) + 1, 'urls': urls,
+                           'filenames': filenames, 'status': failures[0] if failures else 'success',
+                           'failure_reasons': sorted(set(failures))})
+    if not images:
+        images.append({'image_index': 0, 'status': 'failure_no_image',
+                       'failure_reasons': ['failure_no_image'], 'urls': [], 'filenames': []})
     result = {'nodes': {}, 'api_logs': [], 'status_outputs': [],
-              'image_statuses': [{'image_index': i, 'status': t} for i, t in enumerate(states, 1)],
+              'image_statuses': images, 'judgment_source': 'returned_image_filenames',
               'fallback': {'text': max(texts, key=len, default=''), 'path': ['Data', 'Datas', 'Texts'], 'missing_roles': ['node_mapping']},
-              'has_task_nodes': True, 'unobserved_task_nodes': [] if states else ['unknown']}
-    result['failed_images'] = [x for x in result['image_statuses'] if x['status'] != 'success']
+              'has_task_nodes': True, 'unobserved_task_nodes': []}
+    result['failed_images'] = [x for x in images if x['status'] != 'success']
     result['generation_failed'] = bool(result['failed_images'])
     return result
 
@@ -903,6 +920,7 @@ class BatchApp(tk.Tk):
                         record.update(status='成功', outputs=outputs(history))
                         if result['generation_failed']:
                             record.update(status='失败', error=f"图片生成失败：{len(result['failed_images'])} / {len(result['image_statuses'])} 张状态不是 success")
+                            record['error'] += '；原因：' + ', '.join(sorted({reason for image in result['failed_images'] for reason in image.get('failure_reasons', [image['status']])}))
                             emit(record['error'])
                         elif result['has_task_nodes'] and result['unobserved_task_nodes']:
                             record['status'] = '生成状态未确认'
