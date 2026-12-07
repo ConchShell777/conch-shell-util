@@ -456,6 +456,7 @@ class BatchApp(tk.Tk):
         self.busy = False
         self.files, self.items, self.params, self.rows = {}, {}, {}, {}
         self.selected, self.names = set(), []
+        self.folder = None
         self.mode = tk.StringVar(value='原生 ComfyUI')
         self.agent_url = tk.StringVar(value='http://10.100.11.53:8317')
         self.agent_index = tk.StringVar(value='0')
@@ -560,7 +561,7 @@ class BatchApp(tk.Tk):
             ttk.Entry(remote, textvariable=variable, width=width).pack(side='left')
         tools = ttk.Frame(self, padding=(10, 0, 10, 8))
         tools.pack(fill='x')
-        for label, callback in (('导入文件夹', self.import_folder), ('一键全选', lambda: self.select_all(True)),
+        for label, callback in (('导入文件夹', self.import_folder), ('刷新目录', self.refresh_folder), ('一键全选', lambda: self.select_all(True)),
                                 ('取消全选', lambda: self.select_all(False)), ('保存配置', self.save_config), ('加载配置', self.load_config)):
             ttk.Button(tools, text=label, command=callback).pack(side='left', padx=(0, 6))
         pane = ttk.Panedwindow(self, orient='horizontal')
@@ -646,8 +647,25 @@ class BatchApp(tk.Tk):
         folder = filedialog.askdirectory(title='选择工作流文件夹')
         if not folder:
             return
+        self.scan_folder(Path(folder))
+
+    def refresh_folder(self):
+        if self.busy:
+            self.log('批次执行中暂不能刷新目录，请等待批次结束')
+            return
+        if self.folder is None:
+            self.log('请先导入工作流文件夹')
+            return
+        self.scan_folder(self.folder, preserve_selection=True)
+
+    def scan_folder(self, root, preserve_selection=False):
+        if not root.is_dir():
+            self.log(f'目录不存在或不可访问：{root}')
+            return
         self.capture_params()
-        root = Path(folder)
+        previous = set(self.selected) if preserve_selection else set()
+        self.folder = root
+        folder = str(root)
         self.files.clear()
         self.selected.clear()
         self.items.clear()
@@ -679,9 +697,10 @@ class BatchApp(tk.Tk):
                 self.files[path] = info
         except Exception as exc:
             self.log(f'读取文件夹出错：{exc}')
+        self.selected = {p for p in previous if p in self.files and not self.files[p]['error']}
         self.refresh_tree()
         self.rebuild_params()
-        self.log(f'已导入 {len(self.files)} 个 JSON 文件：{folder}')
+        self.log(f'已重新读取 {len(self.files)} 个 JSON 文件：{folder}')
 
     def descendants(self, item):
         path = self.items.get(item)

@@ -123,3 +123,9 @@ python -m unittest discover -s comfyui-batch -p "test_*.py" -v
 远程模式以 Data.Datas[].Images 中的图片为判断依据，不再依赖 Texts 状态字符串。没有有效图片 URL 时为 failure_no_image；返回图片文件名不含 failure 时为 success；包含 failure_network、failure_safety、failure_other 等标识时提取原因，只有 failure 时记为 failure_other。检查 URL 解码后的文件名，忽略目录和查询参数；同一图片记录的原图、水印图、缩略图和处理图任一个文件名含 failure，都记为失败。一批中任一图片失败，该次运行标记失败。失败日志和报告包含原因、文件名及 URL；最长文本仍保留作为诊断日志。接口 Status=Failure 时仍按失败处理。结果图片与视频使用接口返回的存储 URL，不拼接本地输出目录。两种环境的地址和 Agent 设置会随参数配置一起保存。
 
 离线测试覆盖 Agent 提交结构、成功空响应、HTTP 200 业务错误、状态识别、失败日志及 NotFound。尚未在真实内网测试环境执行生图。
+
+## 刷新工作流目录
+
+修改本地工作流后，点击“刷新目录”重新扫描当前导入的目录，无需重新选择路径。文件内容、占位符、新增及删除的 JSON 都会更新。仍然存在且有效的文件保留勾选；新增文件默认不勾选，已删除或变为无效 JSON 的文件自动取消勾选。填写过的同名参数会保留。
+
+执行中的批次使用开始时的工作流快照，批次结束后才可刷新；刷新只影响下一批执行。
